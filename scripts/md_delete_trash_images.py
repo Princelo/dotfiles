@@ -9,11 +9,16 @@ image files to the OS Trash before removing the Markdown file.
 from __future__ import annotations
 
 import argparse
+import datetime
+import errno
+import os
 import re
 import shutil
+import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import quote
 from urllib.parse import unquote, urlparse
 
 
@@ -138,24 +143,259 @@ def _trash_dir() -> Path | None:
     return None
 
 
+def _linux_home_trash_base() -> Path:
+    return Path.home() / ".local/share/Trash"
+
+
+def _linux_trash_base_for_path(path: Path) -> Path:
+    """Return a best-effort FreeDesktop trash base directory.
+
+    FreeDesktop trash layout is:
+      <trash-base>/files
+      <trash-base>/info
+
+    For files on other mounts, the spec prefers using a trash directory on that
+    mount (e.g. `<mount>/.Trash-<uid>` or `<mount>/.Trash/<uid>`). If that
+    isn't writable, fall back to the user's home trash.
+    """
+
+    home_base = _linux_home_trash_base()
+    uid = os.getuid()
+
+    try:
+        mount_point = _find_mount_point(path)
+    except Exception:  # noqa: BLE001
+        mount_point = Path("/")
+
+    candidates: list[Path] = [
+        mount_point / f".Trash-{uid}",
+        mount_point / ".Trash" / str(uid),
+        home_base,
+    ]
+
+    for base in candidates:
+        try:
+            (base / "files").mkdir(parents=True, exist_ok=True)
+            (base / "info").mkdir(parents=True, exist_ok=True)
+            return base
+        except OSError:
+            continue
+
+    # As a last resort, return the home base (caller will error later if needed).
+    return home_base
+
+
+def _write_trashinfo(info_dir: Path, *, trashed_name: str, original_path: Path) -> None:
+    """Write a `.trashinfo` file per FreeDesktop spec."""
+
+    # Spec wants URL-escaped path in `Path=`.
+    # Use absolute path; don't resolve symlinks so "Put back" is meaningful.
+    original_abs = str(original_path.absolute())
+    encoded_path = quote(original_abs, safe="/-._~")
+
+    # Most implementations use local time without a timezone suffix.
+    deletion_date = datetime.datetime.now().replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%S")
+
+    trashinfo_path = info_dir / f"{trashed_name}.trashinfo"
+    payload = (
+        "[Trash Info]\n"
+        f"Path={encoded_path}\n"
+        f"DeletionDate={deletion_date}\n"
+    )
+    trashinfo_path.write_text(payload, encoding="utf-8")
+
+
+def _find_mount_point(path: Path) -> Path:
+    cur = path.resolve()
+    while True:
+        if os.path.ismount(cur):
+            return cur
+        parent = cur.parent
+        if parent == cur:
+            return cur
+        cur = parent
+
+
+def _trash_dir_for_path(path: Path) -> Path | None:
+    """Best-effort OS trash directory for a specific path.
+
+    On macOS, using `~/.Trash` for files on other volumes forces a cross-device
+    copy+delete (losing metadata like Finder tags and original creation time).
+    Finder instead trashes files *within the same volume* under
+    `<volume>/.Trashes/<uid>`.
+    """
+
+    if sys.platform == "darwin":
+        home_trash = Path.home() / ".Trash"
+        try:
+            if home_trash.exists() and os.stat(path).st_dev == os.stat(home_trash).st_dev:
+                return home_trash
+        except FileNotFoundError:
+            pass
+
+        mount_point = _find_mount_point(path)
+        return mount_point / ".Trashes" / str(os.getuid())
+
+    return _trash_dir()
+
+
+def _trash_via_osascript(path: Path) -> None:
+    """Trash a path via Finder (macOS).
+
+    This preserves Finder's Trash metadata (e.g. original location / "Put Back")
+    better than manually moving files into `~/.Trash`.
+    """
+
+    script = (
+        "on run argv\n"
+        "  tell application \"Finder\" to delete POSIX file (item 1 of argv)\n"
+        "end run\n"
+    )
+    result = subprocess.run(
+        ["osascript", "-e", script, str(path)],
+        check=False,
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        raise RuntimeError(f"osascript failed (exit {result.returncode}): {detail}")
+
+
+def _trash_via_cli(path: Path) -> None:
+    """Trash a path via an external CLI (best-effort).
+
+    On macOS, many people install a `trash` command (often via Homebrew).
+    That command typically uses the system trash APIs and tends to preserve
+    Finder's Trash metadata better than manually moving files into `.Trash`.
+    """
+
+    if sys.platform == "darwin":
+        trash_bin = shutil.which("trash")
+        if trash_bin is None:
+            raise FileNotFoundError("'trash' command not found")
+        subprocess.run([trash_bin, str(path)], check=True)
+        return
+
+    if sys.platform.startswith("linux"):
+        gio = shutil.which("gio")
+        if gio is not None:
+            subprocess.run([gio, "trash", str(path)], check=True)
+            return
+
+        trash_put = shutil.which("trash-put")
+        if trash_put is not None:
+            subprocess.run([trash_put, str(path)], check=True)
+            return
+
+        raise FileNotFoundError("No trash CLI found (tried: gio, trash-put)")
+
+    raise FileNotFoundError("No supported trash CLI for this OS")
+
+
+def _copy_xattrs(src: Path, dst: Path) -> None:
+    listxattr = getattr(os, "listxattr", None)
+    getxattr = getattr(os, "getxattr", None)
+    setxattr = getattr(os, "setxattr", None)
+    if listxattr is None or getxattr is None or setxattr is None:
+        return
+
+    try:
+        names = listxattr(src, follow_symlinks=False)
+    except OSError:
+        return
+
+    for name in names:
+        try:
+            value = getxattr(src, name, follow_symlinks=False)
+            setxattr(dst, name, value, follow_symlinks=False)
+        except OSError:
+            # Best-effort: skip attributes we can't read/write.
+            continue
+
+
+def _move_preserving_metadata(src: Path, dst: Path) -> None:
+    """Move `src` to `dst`, preserving metadata as best as possible.
+
+    - Prefer rename(2) when possible (preserves all metadata).
+    - If a cross-device move is required, copy + copy xattrs + delete.
+    """
+
+    try:
+        os.rename(src, dst)
+        return
+    except OSError as e:
+        if e.errno != errno.EXDEV:
+            raise
+
+    if src.is_symlink():
+        target = os.readlink(src)
+        os.symlink(target, dst)
+        src.unlink()
+        return
+
+    if src.is_dir():
+        # Not expected for this script, but keep behavior sensible.
+        shutil.copytree(src, dst, symlinks=True, copy_function=shutil.copy2)
+        shutil.rmtree(src)
+        return
+
+    shutil.copy2(src, dst)
+    _copy_xattrs(src, dst)
+    src.unlink()
+
+
 def _move_to_trash_fallback(path: Path) -> None:
-    trash_dir = _trash_dir()
+    if sys.platform.startswith("linux"):
+        base = _linux_trash_base_for_path(path)
+        files_dir = base / "files"
+        info_dir = base / "info"
+
+        original_path = path
+        candidate = files_dir / path.name
+        if not candidate.exists() and not (info_dir / f"{candidate.name}.trashinfo").exists():
+            _move_preserving_metadata(path, candidate)
+            _write_trashinfo(info_dir, trashed_name=candidate.name, original_path=original_path)
+            return
+
+        stem, suffix = path.stem, path.suffix
+        for i in range(1, 10_000):
+            candidate = files_dir / f"{stem}-{i}{suffix}"
+            if candidate.exists() or (info_dir / f"{candidate.name}.trashinfo").exists():
+                continue
+            _move_preserving_metadata(path, candidate)
+            _write_trashinfo(info_dir, trashed_name=candidate.name, original_path=original_path)
+            return
+
+        raise RuntimeError(f"Failed to generate unique trash filename for: {path}")
+
+    trash_dir = _trash_dir_for_path(path)
     if trash_dir is None:
         raise RuntimeError(
             "No Trash implementation for this OS without 'send2trash'."
         )
-    trash_dir.mkdir(parents=True, exist_ok=True)
+
+    try:
+        trash_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        # Some volumes (or mount options) may not allow creating `.Trashes`.
+        # Fall back to the default per-user trash directory.
+        fallback = _trash_dir()
+        if fallback is None or fallback == trash_dir:
+            raise
+        fallback.mkdir(parents=True, exist_ok=True)
+        trash_dir = fallback
 
     candidate = trash_dir / path.name
     if not candidate.exists():
-        shutil.move(str(path), str(candidate))
+        _move_preserving_metadata(path, candidate)
         return
 
     stem, suffix = path.stem, path.suffix
     for i in range(1, 10_000):
         candidate = trash_dir / f"{stem}-{i}{suffix}"
         if not candidate.exists():
-            shutil.move(str(path), str(candidate))
+            _move_preserving_metadata(path, candidate)
             return
 
     raise RuntimeError(f"Failed to generate unique trash filename for: {path}")
@@ -169,6 +409,24 @@ def move_to_trash(path: Path) -> None:
         send2trash(str(path))
         return
     except ModuleNotFoundError:
+        if sys.platform == "darwin":
+            try:
+                _trash_via_cli(path)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+
+            try:
+                _trash_via_osascript(path)
+                return
+            except Exception:  # noqa: BLE001
+                pass
+        elif sys.platform.startswith("linux"):
+            try:
+                _trash_via_cli(path)
+                return
+            except Exception:  # noqa: BLE001
+                pass
         _move_to_trash_fallback(path)
 
 
