@@ -380,8 +380,12 @@ api.nvim_create_autocmd("VimEnter", {
 })
 
 -- Diagnostics (global)
-keymap("n", "[d", vim.diagnostic.goto_prev, { desc = "Diagnostic: previous" })
-keymap("n", "]d", vim.diagnostic.goto_next, { desc = "Diagnostic: next" })
+keymap("n", "[d", function()
+  vim.diagnostic.jump({ count = -1 })
+end, { desc = "Diagnostic: previous" })
+keymap("n", "]d", function()
+  vim.diagnostic.jump({ count = 1 })
+end, { desc = "Diagnostic: next" })
 keymap("n", "<leader>dq", vim.diagnostic.setqflist, { desc = "Diagnostic: quickfix" })
 
 local diagnostics_active = true

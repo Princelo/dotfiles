@@ -3,7 +3,6 @@ export GOROOT=/usr/lib/go
 if [[ "$(uname)" == "Darwin" ]]; then
     export GOROOT=/usr/local/go
     export PATH="/opt/homebrew/opt/trash/bin:$PATH"
-    alias posting="TERM_PROGRAM=Apple_Terminal posting"
 fi
 export GOPATH=$HOME/go
 plugins=(
@@ -29,6 +28,7 @@ alias vf='vim $(fzf)'
 export LANGUAGE="en_US.UTF-8"
 export LC_ALL="en_US.UTF-8"
 export EDITOR='nvim'
+export TLDR_AUTO_UPDATE_DISABLED=1
 alias proxy="export https_proxy=http://127.0.0.1:$PROXY_PORT;export http_proxy=http://127.0.0.1:$PROXY_PORT;export all_proxy=socks5://127.0.0.1:$PROXY_PORT"
 alias unproxy='unset https_proxy;unset http_proxy;unset all_proxy'
 alias ts="python3 $HOME/.dotfiles/scripts/ts.py"
@@ -100,4 +100,6 @@ hjson() {
 json() {
     jq < "$1" | nvim -c 'set ft=json' -c 'Light' -c 'set nornu'
 }
-
+dedup() {
+  awk '!seen[$0]++' "$@"
+}
